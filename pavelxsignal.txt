@@ -1,0 +1,604 @@
+// Pavel Signal Bot — Multi-source (Binance Klines, CoinGecko fallback, Binance WebSocket ticks)
+// Unlock password: pavel.com
+// Paste entire script into browser console (on a neutral page like about:blank) and run.
+
+(async function(){
+  // ---------- tiny helpers ----------
+  function el(tag, styles = {}, text = '') {
+    const e = document.createElement(tag);
+    Object.assign(e.style, styles);
+    if (text) e.textContent = text;
+    return e;
+  }
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const now = () => Date.now();
+
+  // ---------- config ----------
+  const PASSWORD = 'pavel.com';
+  const CRYPTOS = [
+    { symbol: 'BTCUSDT', cgId: 'bitcoin', name: 'BTC/USDT' },
+    { symbol: 'ETHUSDT', cgId: 'ethereum', name: 'ETH/USDT' },
+    { symbol: 'SOLUSDT', cgId: 'solana', name: 'SOL/USDT' },
+    { symbol: 'BNBUSDT', cgId: 'binancecoin', name: 'BNB/USDT' },
+    { symbol: 'ADAUSDT', cgId: 'cardano', name: 'ADA/USDT' },
+    { symbol: 'XRPUSDT', cgId: 'ripple', name: 'XRP/USDT' },
+    { symbol: 'DOGEUSDT', cgId: 'dogecoin', name: 'DOGE/USDT' },
+    { symbol: 'LTCUSDT', cgId: 'litecoin', name: 'LTC/USDT' },
+    { symbol: 'LINKUSDT', cgId: 'chainlink', name: 'LINK/USDT' },
+    { symbol: 'DOTUSDT', cgId: 'polkadot', name: 'DOT/USDT' }
+  ];
+  const QUOTEX_PAIRS = ['EUR/USD','USD/JPY','GBP/USD','AUD/USD','USD/CAD','NZD/USD','USD/CHF','EUR/GBP','EUR/JPY','GBP/JPY'];
+  const TIMEFRAMES = [
+    { label: '5s', seconds: 5 },
+    { label: '1m', seconds: 60 },
+    { label: '2m', seconds: 120 },
+    { label: '5m', seconds: 300 },
+    { label: '10m', seconds: 600 },
+    { label: '1h', seconds: 3600 }
+  ];
+
+  // ---------- in-memory stores ----------
+  const store = {
+    ticks: {},     // ticks[symbol] = [{t,price}]
+    klinesCache: {}, // klinesCache[symbol_interval] = [{t,open,high,low,close,volume}]
+    forex: {},     // forex[pair] = [{t,price}]
+    ws: {},        // ws connections for symbols
+    pollers: {}    // forex poller intervals
+  };
+
+  // ---------- network helpers ----------
+  async function fetchBinanceKlines(symbol, interval='1m', limit=200) {
+    try {
+      const url = `https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`;
+      const r = await fetch(url);
+      if (!r.ok) throw new Error('binance klines failed');
+      const data = await r.json();
+      // map to candle objects
+      return data.map(d => ({
+        t: d[0],
+        open: +d[1],
+        high: +d[2],
+        low: +d[3],
+        close: +d[4],
+        volume: +d[5]
+      }));
+    } catch (e) {
+      // console.warn('Binance klines error', e);
+      return null;
+    }
+  }
+
+  // CoinGecko fallback: build synthetic candles from price history
+  async function fetchCoinGeckoCandles(cgId, minutesPerCandle=1, limit=200) {
+    try {
+      // request 2 days of minute-ish data
+      const days = 2;
+      const url = `https://api.coingecko.com/api/v3/coins/${cgId}/market_chart?vs_currency=usd&days=${days}`;
+      const r = await fetch(url);
+      if (!r.ok) throw new Error('coingecko fail');
+      const j = await r.json();
+      const prices = j.prices || []; // [ [ts, price], ... ]
+      if (prices.length === 0) return null;
+
+      const bucketMs = minutesPerCandle * 60 * 1000;
+      const buckets = new Map();
+      for (const p of prices) {
+        const ts = p[0];
+        const price = p[1];
+        const key = Math.floor(ts / bucketMs) * bucketMs;
+        if (!buckets.has(key)) buckets.set(key, {open: price, high: price, low: price, close: price, t: key, volume: 0});
+        else {
+          const b = buckets.get(key);
+          b.high = Math.max(b.high, price);
+          b.low = Math.min(b.low, price);
+          b.close = price;
+        }
+      }
+      const keys = Array.from(buckets.keys()).sort((a,b)=>a-b);
+      const out = keys.slice(-limit).map(k => {
+        const b = buckets.get(k);
+        return { t: k, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume };
+      });
+      return out;
+    } catch (e) {
+      // console.warn('CoinGecko candles fail', e);
+      return null;
+    }
+  }
+
+  async function fetchForexRate(pair) {
+    try {
+      const [b, q] = pair.split('/');
+      const r = await fetch(`https://api.exchangerate.host/latest?base=${b}&symbols=${q}`);
+      if (r.ok) {
+        const j = await r.json();
+        if (j.rates && j.rates[q]) return +j.rates[q];
+      }
+    } catch (e) {}
+    try {
+      const [b,q] = pair.split('/');
+      const r2 = await fetch(`https://api.frankfurter.app/latest?from=${b}&to=${q}`);
+      if (r2.ok) {
+        const j2 = await r2.json();
+        if (j2.rates && j2.rates[q]) return +j2.rates[q];
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  // Fetch spot price with multiple fallbacks (CoinGecko simple -> Binance ticker -> Coinbase)
+  async function fetchSpotPrice(symbol, cgId) {
+    try {
+      if (cgId) {
+        const r = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${cgId}&vs_currencies=usd`);
+        if (r.ok) {
+          const j = await r.json();
+          if (j[cgId] && j[cgId].usd) return +j[cgId].usd;
+        }
+      }
+    } catch (e) {}
+    try {
+      const r2 = await fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${symbol}`);
+      if (r2.ok) {
+        const j2 = await r2.json();
+        if (j2.price) return +j2.price;
+      }
+    } catch (e) {}
+    try {
+      const map = { BTCUSDT:'BTC-USD', ETHUSDT:'ETH-USD', SOLUSDT:'SOL-USD', BNBUSDT:'BNB-USD', ADAUSDT:'ADA-USD', XRPUSDT:'XRP-USD', DOGEUSDT:'DOGE-USD', LTCUSDT:'LTC-USD', LINKUSDT:'LINK-USD', DOTUSDT:'DOT-USD' };
+      const p = map[symbol];
+      if (p) {
+        const r3 = await fetch(`https://api.coinbase.com/v2/prices/${p}/spot`);
+        if (r3.ok) {
+          const j3 = await r3.json();
+          return +j3.data.amount;
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  // ---------- WebSocket ticks (Binance trades) ----------
+  function startBinanceWS(symbol) {
+    if (store.ws[symbol]) return;
+    store.ticks[symbol] = store.ticks[symbol] || [];
+    try {
+      const stream = symbol.toLowerCase() + '@trade';
+      const ws = new WebSocket(`wss://stream.binance.com:9443/ws/${stream}`);
+      ws.onopen = () => { /*console.log('ws open', symbol)*/ };
+      ws.onmessage = (m) => {
+        try {
+          const j = JSON.parse(m.data);
+          const p = parseFloat(j.p || j.p || j.price); // trade price is in p
+          if (!isNaN(p)) {
+            store.ticks[symbol].push({ t: now(), price: p });
+            if (store.ticks[symbol].length > 6000) store.ticks[symbol].shift();
+          }
+        } catch(e){}
+      };
+      ws.onerror = ()=>{/*console.warn('ws err',symbol)*/};
+      ws.onclose = ()=>{ delete store.ws[symbol]; /*console.log('ws closed',symbol)*/ };
+      store.ws[symbol] = ws;
+    } catch (e) {
+      // console.warn('ws open fail', e);
+    }
+  }
+
+  // Stop everything (not used automatically but convenient)
+  function stopAll() {
+    for (const k in store.ws) try{ store.ws[k].close(); }catch(e){}
+    for (const k in store.pollers) try{ clearInterval(store.pollers[k]); }catch(e){}
+  }
+
+  // ---------- candle builder from ticks/local history ----------
+  function buildCandlesFromTicks(ticks, timeframeSeconds) {
+    if (!ticks || ticks.length === 0) return [];
+    const bucketMs = timeframeSeconds * 1000;
+    const buckets = new Map();
+    for (const p of ticks) {
+      const key = Math.floor(p.t / bucketMs) * bucketMs;
+      if (!buckets.has(key)) buckets.set(key, { open: p.price, high: p.price, low: p.price, close: p.price, t: key });
+      else {
+        const b = buckets.get(key);
+        b.high = Math.max(b.high, p.price);
+        b.low = Math.min(b.low, p.price);
+        b.close = p.price;
+      }
+    }
+    const keys = Array.from(buckets.keys()).sort((a,b)=>a-b);
+    return keys.map(k => buckets.get(k));
+  }
+
+  // ---------- indicators ----------
+  function sma(values, period) {
+    if (!values || values.length < period) return null;
+    const s = values.slice(-period).reduce((a,b)=>a+b,0);
+    return s / period;
+  }
+  function rsi(values, period=14) {
+    if (!values || values.length < period + 1) return null;
+    let gains = 0, losses = 0;
+    for (let i = values.length - period - 1; i < values.length - 1; i++) {
+      const d = values[i+1] - values[i];
+      if (d > 0) gains += d; else losses -= d;
+    }
+    if (losses === 0) return 100;
+    const avgGain = gains / period, avgLoss = losses / period;
+    const rs = avgGain / avgLoss;
+    return 100 - (100 / (1 + rs));
+  }
+  function bollinger(values, period=20, mult=2) {
+    if (!values || values.length < period) return null;
+    const slice = values.slice(-period);
+    const mean = slice.reduce((a,b)=>a+b,0)/period;
+    const variance = slice.reduce((a,b)=>a + (b-mean)*(b-mean), 0)/period;
+    const sd = Math.sqrt(variance);
+    return { mid: mean, upper: mean + mult*sd, lower: mean - mult*sd };
+  }
+
+  function analyzeCloses(closes, volumesProxy) {
+    // volumesProxy unused but kept for compatibility
+    const reasons = [];
+    const curr = closes[closes.length-1];
+    const prev = closes[closes.length-2] || curr;
+    const s7 = sma(closes,7);
+    const s21 = sma(closes,21);
+    const r = rsi(closes,14);
+    const bb = bollinger(closes,20,2);
+    let score = 0;
+    if (s7 && s21) {
+      if (s7 > s21) { score += 2; reasons.push('SMA7 > SMA21'); }
+      else if (s7 < s21) { score -= 2; reasons.push('SMA7 < SMA21'); }
+    }
+    if (r) {
+      if (r < 30) { score += 1; reasons.push('RSI low'); }
+      else if (r > 70) { score -= 1; reasons.push('RSI high'); }
+    }
+    if (bb) {
+      if (curr > bb.upper) { score += 1; reasons.push('Above BB upper'); }
+      else if (curr < bb.lower) { score -= 1; reasons.push('Below BB lower'); }
+    }
+    const momentum = curr - prev;
+    if (momentum > 0) { score += 0.5; reasons.push('Momentum +'); }
+    else if (momentum < 0) { score -= 0.5; reasons.push('Momentum -'); }
+
+    let signal = 'NO SIGNAL';
+    if (score >= 2) signal = 'LONG';
+    else if (score <= -2) signal = 'SHORT';
+    const confidence = Math.min(99, Math.round(Math.abs(score)/4*100));
+    return { signal, score, reasons, metrics: { curr, s7, s21, r, bb, momentum }, confidence };
+  }
+
+  // ---------- UI ----------
+  const overlay = el('div', { position:'fixed', top:0, left:0, width:'100vw', height:'100vh', background:'#071013cc', zIndex:999999999, display:'flex', alignItems:'center', justifyContent:'center', padding:'12px' });
+  document.body.appendChild(overlay);
+
+  const panel = el('div', { width:'1060px', maxHeight:'92vh', overflowY:'auto', background:'#0b1512', padding:'16px', borderRadius:'12px', boxShadow:'0 0 30px #22ff77', color:'#e6ffee', fontFamily:'Segoe UI' });
+  overlay.appendChild(panel);
+
+  const header = el('div', { display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:'12px' });
+  header.appendChild(el('div', { fontSize:'20px', fontWeight:900, color:'#22ff77' }, 'Pavel Signal Bot — Real-data mode'));
+  const pwdBox = el('div', { display:'flex', gap:'8px', alignItems:'center' });
+  const pwdIn = el('input', { padding:'8px', borderRadius:'6px', border:'none', background:'#071013', color:'#aaffaa' }); pwdIn.type='password'; pwdIn.placeholder='password';
+  const pwdBtn = el('button', { padding:'8px 12px', background:'#22ff77', border:'none', borderRadius:'6px', cursor:'pointer' }, 'Unlock');
+  pwdBox.appendChild(pwdIn); pwdBox.appendChild(pwdBtn);
+  header.appendChild(pwdBox);
+  panel.appendChild(header);
+
+  // controls area
+  const controlsRow = el('div', { display:'flex', gap:'12px', alignItems:'flex-start', marginBottom:'12px' });
+  panel.appendChild(controlsRow);
+
+  const modeSel = el('select', { padding:'8px', borderRadius:'8px', background:'#071013', color:'#aaffaa' });
+  ['Crypto','Quotex'].forEach(m=> { const o=document.createElement('option'); o.value=m; o.textContent=m; modeSel.appendChild(o); });
+  controlsRow.appendChild(modeSel);
+
+  // assets
+  const assetsWrap = el('div', { display:'flex', gap:'12px' });
+  controlsRow.appendChild(assetsWrap);
+
+  const cryptoBox = el('div', { background:'#08120f', padding:'10px', borderRadius:'8px', border:'1px solid #113322' });
+  cryptoBox.appendChild(el('div', { fontWeight:800, color:'#33ff88', marginBottom:'8px' }, 'Crypto'));
+  const cryptoList = el('div', { display:'grid', gridTemplateColumns:'1fr 1fr', gap:'6px', maxHeight:'220px', overflowY:'auto' });
+  CRYPTOS.forEach(c => {
+    const lab = el('label', { color:'#d2f7df' });
+    const cb = document.createElement('input'); cb.type='checkbox'; cb.value=c.symbol; cb.style.marginRight='8px';
+    lab.appendChild(cb); lab.appendChild(document.createTextNode(c.name));
+    cryptoList.appendChild(lab);
+  });
+  cryptoBox.appendChild(cryptoList);
+  assetsWrap.appendChild(cryptoBox);
+
+  const forexBox = el('div', { background:'#08120f', padding:'10px', borderRadius:'8px', border:'1px solid #113322' });
+  forexBox.appendChild(el('div', { fontWeight:800, color:'#33ff88', marginBottom:'8px' }, 'Quotex / Forex'));
+  const forexList = el('div', { display:'grid', gridTemplateColumns:'1fr 1fr', gap:'6px', maxHeight:'220px', overflowY:'auto' });
+  QUOTEX_PAIRS.forEach(p => {
+    const lab = el('label', { color:'#d2f7df' });
+    const cb = document.createElement('input'); cb.type='checkbox'; cb.value=p; cb.style.marginRight='8px';
+    lab.appendChild(cb); lab.appendChild(document.createTextNode(p));
+    forexList.appendChild(lab);
+  });
+  forexBox.appendChild(forexList);
+  assetsWrap.appendChild(forexBox);
+
+  controlsRow.appendChild(assetsWrap);
+
+  // timeframes
+  const tfBox = el('div', { background:'#08120f', padding:'10px', borderRadius:'8px', border:'1px solid #113322' });
+  tfBox.appendChild(el('div', { fontWeight:800, color:'#33ff88', marginBottom:'8px' }, 'Timeframes'));
+  const tfList = el('div', { display:'flex', gap:'8px', flexWrap:'wrap' });
+  TIMEFRAMES.forEach(t => {
+    const lab = el('label', { color:'#d2f7df' });
+    const cb = document.createElement('input'); cb.type='checkbox'; cb.value=t.label; cb.style.marginRight='6px';
+    lab.appendChild(cb); lab.appendChild(document.createTextNode(t.label));
+    tfList.appendChild(lab);
+  });
+  tfBox.appendChild(tfList);
+  controlsRow.appendChild(tfBox);
+
+  const analyzeBtn = el('button', { padding:'10px 16px', background:'#33ff77', borderRadius:'8px', border:'none', cursor:'pointer' }, 'Analyze & Signal');
+  controlsRow.appendChild(analyzeBtn);
+
+  // results area
+  const results = el('div', { marginTop:'12px', display:'grid', gap:'10px' });
+  panel.appendChild(results);
+
+  // unlocked flag
+  let unlocked = false;
+
+  // ---------- behaviors ----------
+  pwdBtn.onclick = () => {
+    if (pwdIn.value === PASSWORD) {
+      unlocked = true;
+      pwdIn.disabled = true;
+      pwdBtn.disabled = true;
+      pwdBtn.textContent = 'Unlocked';
+      panel.appendChild(el('div', { color:'#0f0', marginTop:'8px' }, 'Unlocked — select assets & timeframes, then click Analyze & Signal'));
+    } else {
+      alert('Wrong password');
+    }
+  };
+
+  // when user checks assets while unlocked, start websocket/pollers for them
+  cryptoList.addEventListener('change', () => {
+    if (!unlocked) return;
+    const checked = Array.from(cryptoList.querySelectorAll('input[type=checkbox]:checked')).map(i => i.value);
+    checked.forEach(sym => {
+      startBinanceWS(sym);
+    });
+  });
+  forexList.addEventListener('change', () => {
+    if (!unlocked) return;
+    const checked = Array.from(forexList.querySelectorAll('input[type=checkbox]:checked')).map(i => i.value);
+    checked.forEach(p => {
+      if (!store.pollers[p]) {
+        // initial poll + interval
+        (async ()=>{
+          const v = await fetchForexRate(p);
+          if (v != null) {
+            store.forex[p] = store.forex[p] || [];
+            store.forex[p].push({ t: now(), price: v });
+          }
+        })();
+        store.pollers[p] = setInterval(async ()=> {
+          const v = await fetchForexRate(p);
+          if (v != null) {
+            store.forex[p] = store.forex[p] || [];
+            store.forex[p].push({ t: now(), price: v });
+            if (store.forex[p].length > 2000) store.forex[p].shift();
+          }
+        }, 2000);
+      }
+    });
+  });
+
+  // ---------- main analyze handler ----------
+  analyzeBtn.onclick = async () => {
+    if (!unlocked) { alert('Unlock first'); return; }
+
+    const mode = modeSel.value;
+    const selectedTFs = Array.from(tfList.querySelectorAll('input[type=checkbox]:checked')).map(i => i.value);
+    const selectedCrypto = Array.from(cryptoList.querySelectorAll('input[type=checkbox]:checked')).map(i => i.value);
+    const selectedForex = Array.from(forexList.querySelectorAll('input[type=checkbox]:checked')).map(i => i.value);
+
+    if (selectedTFs.length === 0) { alert('Select at least one timeframe'); return; }
+    if (mode === 'Crypto' && selectedCrypto.length === 0) { alert('Select at least one crypto'); return; }
+    if (mode === 'Quotex' && selectedForex.length === 0) { alert('Select at least one pair'); return; }
+
+    // start websocket/polling for any selected assets if not started
+    selectedCrypto.forEach(sym => startBinanceWS(sym));
+    selectedForex.forEach(p => {
+      if (!store.pollers[p]) {
+        store.pollers[p] = setInterval(async ()=> {
+          const v = await fetchForexRate(p);
+          if (v != null) {
+            store.forex[p] = store.forex[p] || [];
+            store.forex[p].push({ t: now(), price: v });
+            if (store.forex[p].length > 2000) store.forex[p].shift();
+          }
+        }, 2000);
+      }
+    });
+
+    // clear results
+    while (results.firstChild) results.removeChild(results.firstChild);
+
+    const targets = [];
+    if (mode === 'Crypto') {
+      for (const sym of selectedCrypto) for (const tf of selectedTFs) targets.push({ mode:'Crypto', asset: sym, tf });
+    } else {
+      for (const p of selectedForex) for (const tf of selectedTFs) targets.push({ mode:'Quotex', asset: p, tf });
+    }
+
+    const topSignals = [];
+
+    for (const target of targets) {
+      const tfObj = TIMEFRAMES.find(t => t.label === target.tf);
+      const card = el('div', { background:'#071815', padding:'10px', borderRadius:'8px', border:'1px solid #113322', color:'#dfffe6' });
+      const headerRow = el('div', { display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:'6px' });
+      const title = el('div', { fontWeight:900, color:'#33ff88' }, `${target.asset} • ${target.tf}`);
+      const status = el('div', { fontWeight:900, color:'#aaa' }, 'Ready');
+      headerRow.appendChild(title); headerRow.appendChild(status); card.appendChild(headerRow);
+      const metrics = el('div', { fontSize:'13px', color:'#cfeedd', marginBottom:'6px' }); card.appendChild(metrics);
+      const reasons = el('div', { fontSize:'13px', color:'#aaddcc', marginBottom:'6px' }); card.appendChild(reasons);
+      const controlRow = el('div', { display:'flex', gap:'8px', alignItems:'center' });
+      const startBtn = el('button', { padding:'8px 12px', background:'#33ff77', border:'none', borderRadius:'8px', cursor:'pointer' }, 'Start Trade');
+      const removeBtn = el('button', { padding:'8px 12px', background:'#ff5555', border:'none', borderRadius:'8px', cursor:'pointer', color:'#fff' }, 'Remove');
+      const countdown = el('div', { marginLeft:'8px', fontWeight:900, color:'#fff' }, '');
+      controlRow.appendChild(startBtn); controlRow.appendChild(removeBtn); controlRow.appendChild(countdown);
+      card.appendChild(controlRow);
+      results.appendChild(card);
+
+      // analysis flow:
+      if (target.mode === 'Crypto') {
+        status.textContent = 'Getting data...'; status.style.color = '#ffdd55';
+        // Try Binance klines first
+        let klines = await fetchBinanceKlines(target.asset, (target.tf === '5s' ? '1m' : target.tf), 300).catch(()=>null);
+        if (!klines || klines.length < 25) {
+          // fallback to CoinGecko synth candles
+          const mapping = CRYPTOS.find(c=>c.symbol===target.asset);
+          if (mapping) {
+            const minutesPerCandle = target.tf === '5s' ? 1 : (target.tf.endsWith('m') ? parseInt(target.tf) : (target.tf === '1h' ? 60 : 1));
+            klines = await fetchCoinGeckoCandles(mapping.cgId, minutesPerCandle, 300);
+            // use klines if good
+          }
+        }
+        // final fallback: build candles from websocket ticks collected so far
+        if ((!klines || klines.length < 10) && store.ticks[target.asset] && store.ticks[target.asset].length > 10) {
+          const ticks = store.ticks[target.asset].slice();
+          const tfSeconds = (target.tf === '5s') ? 5 : (target.tf === '1m' ? 60 : (target.tf === '2m' ? 120 : (target.tf === '5m' ? 300 : (target.tf === '10m' ? 600 : 3600))));
+          const built = buildCandlesFromTicks(ticks, tfSeconds);
+          klines = built;
+        }
+
+        if (!klines || klines.length < 8) {
+          status.textContent = 'No data'; status.style.color = '#f33';
+          continue;
+        }
+
+        const closes = klines.map(c => c.close);
+        const analysis = analyzeCloses(closes, null);
+        metrics.textContent = `Price: ${analysis.metrics.curr.toFixed(6)}  Score: ${analysis.score.toFixed(2)}  Conf: ${analysis.confidence}%`;
+        reasons.textContent = 'Reasons: ' + (analysis.reasons.length ? analysis.reasons.join(' • ') : 'none');
+        status.textContent = analysis.signal;
+        status.style.color = analysis.signal === 'LONG' ? '#0f0' : analysis.signal === 'SHORT' ? '#f33' : '#aaa';
+
+        topSignals.push({ asset: target.asset, tf: target.tf, analysis });
+
+        // Start trade uses latest tick or spot
+        startBtn.onclick = async () => {
+          if (analysis.signal === 'NO SIGNAL') { alert('No clear signal'); return; }
+          startBtn.disabled = true;
+          // get entry price from most recent tick or spot
+          let entry = null;
+          const recentTick = (store.ticks[target.asset]||[]).slice(-1)[0];
+          if (recentTick) entry = recentTick.price;
+          if (!entry) {
+            const mapping = CRYPTOS.find(c=>c.symbol===target.asset);
+            entry = await fetchSpotPrice(target.asset, mapping ? mapping.cgId : null);
+          }
+          if (!entry) { alert('Entry price failed'); startBtn.disabled = false; return; }
+          // countdown and evaluate using live store (websocket continues)
+          await runCountdownAndEval({ mode:'Crypto', asset: target.asset, seconds: tfObj.seconds, direction: analysis.signal, entry, nodes:{status, countdown, startBtn} });
+        };
+      } else {
+        // QUOTEX / forex
+        status.textContent = 'Getting forex data...'; status.style.color = '#ffdd55';
+        // try remote rate
+        let rate = await fetchForexRate(target.asset);
+        // if no remote rate yet, try local stored series
+        if ((!rate) && store.forex[target.asset] && store.forex[target.asset].length > 5) {
+          const candles = buildCandlesFromTicks(store.forex[target.asset].map(x=>({t:x.t, price:x.price})), 60);
+          if (candles && candles.length) rate = candles.slice(-1)[0].close;
+        }
+        if (!rate) { status.textContent = 'No data'; status.style.color = '#f33'; continue; }
+        // momentum quick check
+        const hist = store.forex[target.asset] || [];
+        const tfSeconds = tfObj.seconds;
+        const candles = buildCandlesFromTicks(hist.map(x=>({t:x.t, price:x.price})), tfSeconds);
+        if (!candles || candles.length < 3) { status.textContent = 'No data'; status.style.color = '#f33'; continue; }
+        const closes = candles.map(c => c.close);
+        const last = closes[closes.length-1], prev = closes[closes.length-2];
+        const diff = last - prev;
+        let sig = 'NO SIGNAL';
+        const reasonsArr = [];
+        if (Math.abs(diff) > Math.abs(prev) * 0.0002) { sig = diff > 0 ? 'UP' : 'DOWN'; reasonsArr.push('Momentum'); }
+        metrics.textContent = `Price: ${last.toFixed(6)} Diff:${diff.toFixed(6)}`;
+        reasons.textContent = 'Reasons: ' + (reasonsArr.length ? reasonsArr.join(' • ') : 'none');
+        status.textContent = sig;
+        status.style.color = sig === 'UP' ? '#0f0' : sig === 'DOWN' ? '#f33' : '#aaa';
+
+        topSignals.push({ asset: target.asset, tf: target.tf, analysis: { signal: sig, confidence: sig === 'NO SIGNAL' ? 0 : 60 } });
+
+        startBtn.onclick = async () => {
+          if (sig === 'NO SIGNAL') { alert('No clear signal'); return; }
+          startBtn.disabled = true;
+          // entry from latest stored forex sample or fetch
+          let entry = (store.forex[target.asset]||[]).slice(-1)[0];
+          entry = entry ? entry.price : await fetchForexRate(target.asset);
+          if (!entry) { alert('Entry price failed'); startBtn.disabled = false; return; }
+          await runCountdownAndEval({ mode:'Quotex', asset: target.asset, seconds: tfObj.seconds, direction: sig, entry, nodes:{status, countdown, startBtn} });
+        };
+      }
+
+      removeBtn.onclick = () => card.remove();
+    } // end targets loop
+
+    // quick top signals note
+    const sorted = topSignals.filter(s=>s.analysis && s.analysis.confidence!=null).sort((a,b)=>b.analysis.confidence - a.analysis.confidence).slice(0,5);
+    if (sorted.length) {
+      const topNote = el('div', { background:'#002211', padding:'8px', borderRadius:'8px', color:'#cfeedd' }, 'Top signals:');
+      sorted.forEach(s => topNote.appendChild(el('div', { marginTop:'6px' }, `${s.asset} ${s.tf} → ${s.analysis.signal} (${s.analysis.confidence}%)`)));
+      panel.insertBefore(topNote, results);
+      setTimeout(()=> topNote.remove(), 7000);
+    }
+  }; // analyzeBtn.onclick
+
+  // ---------- countdown & evaluation ----------
+  async function runCountdownAndEval({ mode, asset, seconds, direction, entry, nodes }) {
+    nodes.status.textContent = `LIVE ${direction}`; nodes.status.style.color = '#ffdd55';
+    const end = Date.now() + seconds * 1000;
+    function upd() { nodes.countdown.textContent = `${Math.max(0, Math.round((end - Date.now())/1000))}s`; }
+    upd();
+    const iv = setInterval(upd, 1000);
+    await sleep(seconds * 1000);
+    clearInterval(iv);
+    // final price from store or fetch fallback
+    let final = null;
+    if (mode === 'Crypto') {
+      const last = (store.ticks[asset]||[]).slice(-1)[0];
+      final = last ? last.price : null;
+      if (!final) {
+        const mapping = CRYPTOS.find(c=>c.symbol===asset);
+        final = await fetchSpotPrice(asset, mapping ? mapping.cgId : null);
+      }
+    } else {
+      const last = (store.forex[asset]||[]).slice(-1)[0];
+      final = last ? last.price : null;
+      if (!final) final = await fetchForexRate(asset);
+    }
+    if (final == null) {
+      nodes.status.textContent = 'NO DATA'; nodes.status.style.color = '#f33';
+      nodes.countdown.textContent = '';
+      nodes.startBtn && (nodes.startBtn.disabled = false);
+      return;
+    }
+    let win = false;
+    if (mode === 'Crypto') {
+      if (direction === 'LONG') win = final > entry;
+      else win = final < entry;
+    } else {
+      if (direction === 'UP') win = final > entry;
+      else win = final < entry;
+    }
+    nodes.status.textContent = win ? 'WIN' : 'LOSS';
+    nodes.status.style.color = win ? '#0f0' : '#f33';
+    nodes.countdown.textContent = `Entry:${entry.toFixed(6)} → Final:${final.toFixed(6)}`;
+    nodes.startBtn && (nodes.startBtn.disabled = false);
+  }
+
+  // ---------- final notes ----------
+  panel.appendChild(el('div', { color:'#aaa', fontSize:'12px', marginTop:'10px' }, 'Notes: run this on a neutral page (about:blank or example.com). If the page blocks websockets/fetches you will still see "No data". If you see console errors paste them here and I will fix specifics.'));
+
+  // Done — user will unlock and use Analyze & Signal
+})();
